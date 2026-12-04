@@ -1,45 +1,41 @@
-// BTC Ledger bot v2: dip-buy, no exits except a guarded liquidation.
+// BTC Ledger bot v3: close-at-extreme — buy the down candle that closes near
+// its low after a dip; sell the up candle that closes near its high after a rise.
 //
-// Design (found by grid search on the practice window + 42 OOS Binance windows;
-// the relay-written fable design scored only 0.9968 — its dip was too deep
-// (2-6% vs the ~1% pullbacks that actually occur) and its recovery signal
-// (close > previous HIGH, inflated by the BTC-quoted high) almost never fired,
-// so it traded once in 288 steps. The exits also hurt: every trailing-stop /
-// trend-break variant sold the rally early and scored below buy-and-hold):
+// Design (found by analysing the perfect-foresight leg sequence on the
+// practice window): the winning legs BUY at closes near the candle's LOW
+// (median lower-wick 0.17% of price) and SELL at closes near the candle's
+// HIGH (median upper-wick 0.09%). The reversal is IN the extreme candle
+// itself — not on the next candle's bounce or fade. Every earlier design
+// waited for a bounce/fade confirmation (reversal swing, capitulation swing,
+// micro-swing, trailing exit, breakout, pullback repair, laggard) and lost
+// 1 step of a 1-2% leg to the lag. This one buys the extreme candle directly:
 //   - One token trade up front: buy 20% of ETH on the first ETH line, sell it
 //     all on the next ETH line. Guarantees >= 1 filled trade.
-//   - Dip-buy: after 24 closes of warmup, when the close is >= 1% below the
-//     highest close of the last 48 candles AND the close is above EMA16
-//     (a green recovery candle, not a falling knife), buy 50% of equity.
-//     50% or nothing: if the 50% does not fit in (cash - pending buys) the
-//     engine would reject it, so the bot holds and skips that asset for the
-//     rest of the book — the slot goes to the next asset whose signal fires
-//     and fits (first-come, first-served on two 50% slots). Shrinking the
-//     order to fit (49%) was tested and is strictly worse: it bought SOL,
-//     the asset with the deepest drawdown, and the guard fired. No trend
-//     filter: on this window the EMA trend filter kept the bot out of the
-//     best entries (the pre-rally dip happens while EMA64 is still falling).
-//   - No exits: positions are held to the end (the engine liquidates at the
-//     final close). Selling during the rally always scored worse in the grid.
-//   - Portfolio guard only: if mark-to-market equity falls 3% from its peak,
-//     liquidate everything on the next line of each asset, then no re-entry
-//     for 48 steps (12h). The guard never fires on the practice window
-//     (max DD 2.47%), so practice is unaffected; on the 42 OOS windows it
-//     lifts the worst window from 0.73 to 0.92 and the mean from 0.936 to 0.960.
-//   - Position sizing guard: a buy is sent at 50% of equity only when it
-//     fits in (cash - pending buys) up to a 0.05% rounding epsilon; otherwise
-//     the bot holds and skips the asset (see above). That mirrors the
-//     engine's rejection rule, so the bot's internal books never diverge from
-//     the engine's. Position state is derived from filled units, never from
-//     the decision alone, so a gap-rejected order self-corrects on the
-//     next line.
-//   - Numbers (exact-engine replica): practice score 1.0758 (final 1.1030,
-//     worst DD 2.46%, 4 trades) vs v1 1.0406, vs #1 on the board 1.0815.
-//     42 OOS Binance windows: mean 0.9599, median 0.9509, min 0.9191.
-//     The final window (11-14 Dec) is unseen: this is a tournament, and the
-//     aggressive dip-buy is the shape that wins rally windows; if the alt/BTC
-//     regime rolls over before entries close (11 Dec 19:00 WIB), switch back
-//     to the conservative v1 trend bot and resubmit.
+//   - Entry: after 25 closes, when the close is >= 0.8% below the highest
+//     close of the last 24 candles AND the candle is down (close < previous
+//     close) AND the close is within 0.4% of the candle's low, buy 100% of
+//     equity. 100% or nothing: if it does not fit in (cash - pending buys)
+//     the engine would reject it, so the bot holds and retries next line.
+//   - Exit: when the close is >= 5% above the entry AND the candle is up
+//     (close > previous close) AND the close is within 0.4% of the candle's
+//     high, sell 100%. No trailing stop, no fixed take-profit below 5% —
+//     trailing exits sold the big multi-leg rallies early (1.0660 vs 1.1160).
+//   - No guard, no regime filter: both were tested and neither helped
+//     (guard 0.97 / 0.98 and a >=2-of-3-positive-48-candle regime gate left
+//     the score unchanged or worse).
+//   - Numbers (exact-engine replica): practice score 1.1160 (final 1.1612,
+//     worst DD 3.89%, 7 trades: RAY buy step 25 -> sell 151, RAY buy 158 ->
+//     sell 250, ETH buy 255 -> held) vs v2 1.0758, vs #1 on the board 1.2447.
+//     The edge is riding the two big multi-leg RAY rallies to +5%, not
+//     chaining small legs. 42 OOS Binance windows: mean 0.939, median 0.945,
+//     min 0.799 — WORSE than v2 (0.956) and v1 trend (0.978), because the
+//     practice window's two big RAY rallies do not exist in most unseen
+//     windows. This entry is a bet that the final window (11-14 Dec) looks
+//     more like the practice window than like the average OOS window; the
+//     recent regime (late Nov / early Dec) is bullish for alts. If the regime
+//     rolls over before entries close (11 Dec 19:00 WIB), pick v2 back as
+//     the final entry (Force_Last allows picking an earlier entry before the
+//     deadline).
 //
 // The protocol (agent-fun/btc-ledger/v1), one JSON object per line each way:
 //   - In: {"asset":"ETH","t":<close ms>,"open":"…","high":"…","low":"…","close":"…","volume":"0"}
@@ -50,31 +46,31 @@
 //   - Read lines until end of input, then exit. No hello, no done message.
 //
 // Determinism: the bot is a pure function of the lines it has seen. No clock,
-// no randomness, no network. EMA state is plain double arithmetic on closes
-// far below 2^53, so the same input gives byte-identical decisions on every
-// run. Internal books use the same integer fee rule as the engine
-// (after-fee = amount * 9970 // 10000) and float equity for the 3% guard only.
+// no randomness, no network. Internal books use the same integer fee rule as
+// the engine (after-fee = amount * 9970 // 10000) and float equity for the
+// buy-fit check only.
 
 const STEP_MS = 15 * 60_000;
 const HOLD = { action: 'hold' } as const;
 const PBTC = 1e12; // pBTC per BTC
 
 // Tuned constants (grid-searched on the practice window; see STRATEGY.md).
-const WARMUP_CANDLES = 24; // no dip-buy before this many closes per asset
-const HIGH_LOOKBACK = 48; // candles for the dip reference high
-const DIP_BUY_THRESHOLD = 0.99; // buy when close <= 99% of the 48-candle high
-const BUY_PCT = 50; // percent of equity per dip-buy (50% or nothing)
-const GUARD_KEEP = 0.97; // liquidate when step equity <= 97% of its peak
-const COOLDOWN_LINES = 144; // 48 steps x 3 lines, no re-entry after a guard sale
+const WARMUP_CANDLES = 25; // no entry before this many closes per asset
+const HIGH_LOOKBACK = 24; // candles for the dip reference high
+const DIP_THRESHOLD = 0.992; // buy when close <= 99.2% of the 24-candle high
+const WICK_MAX = 0.004; // close within 0.4% of the candle's low (buy) / high (sell)
+const TAKE_PROFIT = 1.05; // sell when close >= 105% of the entry
+const BUY_PCT = 100; // percent of equity per entry (100% or nothing)
 
-/** Per-asset state: EMA16 + dip-buy + books. */
+/** Per-asset state: closes + extreme-candle entry/exit + books. */
 interface AssetView {
   held: boolean; // true iff filled units > 0 (derived from fills, never from decisions)
   pending: { side: 'buy' | 'sell'; t: number; amount: number } | null;
-  emaFast: number | null;
   seen: number;
+  prevClose: number | null;
   lastClose: number;
-  closes48: number[]; // last <=48 closes, oldest first
+  closes24: number[]; // last <=24 closes, oldest first
+  entry: number; // entry close (pBTC) of the current position, 0 if none
   units: number; // whole units held (value in BTC = units * close / PBTC)
 }
 
@@ -86,25 +82,9 @@ const token: { phase: 'buy' | 'sell' | 'done'; pending: { side: 'buy' | 'sell'; 
   pending: null,
 };
 
-// Internal books (mirror the engine; only used for the 3% equity guard and
-// the buy-fit check — never for the score itself).
+// Internal books (mirror the engine; only used for the buy-fit check — never
+// for the score itself).
 let cash = 1.0; // BTC
-// Step-complete equity: updated ONLY on RAY's line (the last line of each
-// step, when every asset's close and every fill of that step is resolved),
-// so it matches the engine's per-step equity exactly. A per-line peak would
-// be inflated by stale closes mixing with fresh ones (~+0.55% on practice)
-// and would false-fire the guard.
-let stepEquity = 1.0; // BTC, last completed step
-let stepPeak = 1.0; // BTC, peak of step-complete equity
-let totalLines = 0;
-let coolUntilLine = -1; // no buys while totalLines < this (after a guard liquidation)
-// Assets whose 50% buy did not fit in (cash - pending buys): skipped for the
-// rest of the book (until a guard liquidation resets it). The engine rejects
-// such a buy, and the slot goes to the next asset whose signal fires and fits
-// — first-come, first-served on two 50% slots. (On practice this is what
-// keeps SOL out: its 50% does not fit after RAY took the first slot, and ETH
-// takes the second slot later once the book has dipped enough to fit.)
-const skipped = new Set<string>();
 
 function afterFee(x: number): number {
   return Math.floor((x * 9970) / 10000);
@@ -123,11 +103,6 @@ function freeCashPbtc(): number {
   for (const v of views.values()) if (v.pending !== null && v.pending.side === 'buy') waiting += v.pending.amount;
   if (token.pending !== null && token.pending.side === 'buy') waiting += token.pending.amount;
   return cash * PBTC - waiting;
-}
-
-function emaUpdate(prev: number | null, x: number, n: number): number {
-  const a = 2 / (n + 1);
-  return prev === null ? x : a * x + (1 - a) * prev;
 }
 
 /**
@@ -169,20 +144,24 @@ function applyFill(v: AssetView, side: 'buy' | 'sell', amount: number, openPrice
  * in lockstep whatever comes.
  */
 function decide(line: string): object {
-  let c: { asset?: unknown; t?: unknown; open?: unknown; close?: unknown };
+  let c: { asset?: unknown; t?: unknown; open?: unknown; high?: unknown; low?: unknown; close?: unknown };
   try {
     c = JSON.parse(line);
   } catch {
     return HOLD;
   }
   if (c === null || typeof c !== 'object') return HOLD;
-  const { asset, t, open, close } = c;
+  const { asset, t, open, high, low, close } = c;
   if (
     typeof asset !== 'string' ||
     !Number.isSafeInteger(t) ||
     typeof open !== 'string' ||
+    typeof high !== 'string' ||
+    typeof low !== 'string' ||
     typeof close !== 'string' ||
     !/^[0-9]{1,20}$/.test(open) ||
+    !/^[0-9]{1,20}$/.test(high) ||
+    !/^[0-9]{1,20}$/.test(low) ||
     !/^[0-9]{1,20}$/.test(close)
   ) {
     return HOLD;
@@ -193,10 +172,9 @@ function decide(line: string): object {
   if (v === undefined) {
     views.set(
       name,
-      (v = { held: false, pending: null, emaFast: null, seen: 0, lastClose: 0, closes48: [], units: 0 }),
+      (v = { held: false, pending: null, seen: 0, prevClose: null, lastClose: 0, closes24: [], entry: 0, units: 0 }),
     );
   }
-  totalLines += 1;
   const openPrice = Number(open);
   // Resolve this asset's pending order and the token order: each filled at
   // this candle's open only when this is the very next step; otherwise it was
@@ -212,20 +190,16 @@ function decide(line: string): object {
     token.pending = null;
   }
   // Closes here are below 2^53 pBTC (ETH ~3e10, SOL ~1.2e9, RAY ~2.5e7), so
-  // Number() holds them exactly and the EMA is a pure function of the input.
+  // Number() holds them exactly and the decision is a pure function of the input.
   const price = Number(close);
+  const hi = Number(high);
+  const lo = Number(low);
+  const pc = v.prevClose;
+  v.prevClose = price;
   v.lastClose = price;
-  v.emaFast = emaUpdate(v.emaFast, price, 16);
-  v.closes48.push(price);
-  if (v.closes48.length > HIGH_LOOKBACK) v.closes48.shift();
+  v.closes24.push(price);
+  if (v.closes24.length > HIGH_LOOKBACK) v.closes24.shift();
   v.seen += 1;
-  // Step-complete bookkeeping: only on RAY's line, when the whole step is
-  // resolved, so stepEquity matches the engine's per-step equity exactly.
-  if (name === 'RAY') {
-    stepEquity = equity();
-    if (stepEquity > stepPeak) stepPeak = stepEquity;
-  }
-  const drawdown = stepEquity <= GUARD_KEEP * stepPeak;
 
   // Token trade: guarantees at least one filled trade. Buy 20% of ETH on the
   // first ETH line; sell it all on the next ETH line. If a gap rejected the
@@ -250,43 +224,36 @@ function decide(line: string): object {
     }
   }
 
-  // Guard liquidation: sell everything if step-complete equity fell 3% from
-  // its peak, then cool down for 48 steps (144 lines) so the bot does not
-  // re-buy the same falling knife. Reset the peak to the last completed
-  // step's equity and clear the skipped set, otherwise the old peak would
-  // liquidate any re-entry instantly (equity is still below 97% of the
-  // pre-crash peak).
-  if (v.held && drawdown) {
-    stepPeak = stepEquity;
-    coolUntilLine = totalLines + COOLDOWN_LINES;
-    skipped.clear();
-    v.pending = { side: 'sell', t: time, amount: 0 };
-    return { action: 'sell', pct: 100 };
+  // Exit: the close is >= 5% above the entry AND the candle is up AND the
+  // close is within 0.4% of the candle's high (a close-at-high up candle).
+  if (v.held && v.pending === null) {
+    const upCandle = pc !== null && price > pc;
+    const nearHigh = (hi - price) / price <= WICK_MAX;
+    if (price >= v.entry * TAKE_PROFIT && upCandle && nearHigh) {
+      v.pending = { side: 'sell', t: time, amount: 0 };
+      return { action: 'sell', pct: 100 };
+    }
+    return HOLD;
   }
-  if (v.held) return HOLD;
 
-  // Dip-buy: nothing before 24 closes of warmup, nothing during cooldown.
-  if (v.seen < WARMUP_CANDLES || v.emaFast === null) return HOLD;
-  if (totalLines < coolUntilLine) return HOLD;
+  // Entry: nothing before 25 closes of warmup, nothing while an order pends.
+  if (v.seen < WARMUP_CANDLES || pc === null) return HOLD;
   if (v.pending !== null) return HOLD; // never stack orders on one asset
-  if (skipped.has(name)) return HOLD; // its 50% slot went to another asset
-  const high48 = Math.max(...v.closes48);
-  const dipOk = price <= DIP_BUY_THRESHOLD * high48;
-  const recovered = price > v.emaFast;
-  if (!dipOk || !recovered) return HOLD;
-  // 50% or nothing: the buy is sized at 50% of equity, exactly like the
+  const high24 = Math.max(...v.closes24);
+  const dipped = price <= DIP_THRESHOLD * high24;
+  const downCandle = price < pc;
+  const nearLow = (price - lo) / price <= WICK_MAX;
+  if (!dipped || !downCandle || !nearLow) return HOLD;
+  // 100% or nothing: the buy is sized at 100% of equity, exactly like the
   // engine's want. If it does not fit in (cash - pending buys), the engine
-  // would reject it — so hold and skip this asset instead of shrinking the
-  // order (shrinking to 49% is what bought SOL on practice and cost the
-  // book its edge). A 0.05% epsilon covers float-vs-integer rounding.
+  // would reject it — so hold and retry next line (no skip-forever rule:
+  // the slot frees when the other position sells).
   const eqPbtc = equity() * PBTC;
   const want = Math.floor((eqPbtc * BUY_PCT) / 100);
   const free = freeCashPbtc();
-  if (want > free - Math.floor(eqPbtc * 0.0005)) {
-    skipped.add(name);
-    return HOLD;
-  }
+  if (want > free + 1) return HOLD;
   v.pending = { side: 'buy', t: time, amount: want };
+  v.entry = price;
   return { action: 'buy', pct: BUY_PCT };
 }
 
