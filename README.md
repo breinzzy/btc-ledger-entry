@@ -6,9 +6,9 @@
 
 A trading bot for make.fun's "BTC Ledger: Trade 14 Assets, Keep the Most BTC" bounty ($50 in USDC). It starts with 1.0 BTC of paper money and trades ETH, SOL and RAY against BTC on 15-minute candles, scored on final BTC × (1 − worst drawdown).
 
-The bot: one small token trade up front (guarantees the ≥1 filled trade bar), then a slow per-asset trend filter — EMA(16) vs EMA(64) on closes with a 1.00% band, buying 33% on a confirmed uptrend and selling out on a confirmed downtrend. No fast trading: at 15-minute scale the 0.3% fee eats the edge. Full reasoning, measurements and out-of-sample results in [STRATEGY.md](STRATEGY.md).
+The bot (v2): one small token trade up front (guarantees the ≥1 filled trade bar), then a dip-buy — after a 1% pullback from the 48-candle high with the close back above EMA16, it buys 50% of equity, holds to the end, and only liquidates if step-complete equity falls 3% from its peak (with a 12h re-entry cooldown). No fast trading: at 15-minute scale the 0.3% fee eats the edge, and every exit variant tested sold the rally early. Full reasoning, measurements and out-of-sample results in [STRATEGY.md](STRATEGY.md).
 
-Practice window score: **1.0406** (final 1.0614 BTC, worst drawdown 1.96%, 5 trades) vs 0.6209 for the house momentum baseline.
+Practice window score: **1.0758** (final 1.1030 BTC, worst drawdown 2.46%, 4 trades) vs 1.0406 for v1 (slow EMA trend) and 0.6209 for the house momentum baseline. Practice #1 sits at 1.0815.
 
 ## Run it
 
@@ -16,7 +16,7 @@ Practice window score: **1.0406** (final 1.0614 BTC, worst drawdown 1.96%, 5 tra
 node main.ts < candles.ndjson
 ```
 
-Reads one BTC-quoted candle JSON object per line on stdin (`{"asset":"ETH","t":<close ms>,"open":"…","high":"…","low":"…","close":"…","volume":"0"}`), answers each line with exactly one decision line on stdout (`{"action":"hold"}` or `{"action":"buy","pct":33}` / `{"action":"sell","pct":100}`), then exits at end of input. Node 22+, no dependencies, no network, fully deterministic.
+Reads one BTC-quoted candle JSON object per line on stdin (`{"asset":"ETH","t":<close ms>,"open":"…","high":"…","low":"…","close":"…","volume":"0"}`), answers each line with exactly one decision line on stdout (`{"action":"hold"}` or `{"action":"buy","pct":50}` / `{"action":"sell","pct":100}`), then exits at end of input. Node 22+, no dependencies, no network, fully deterministic.
 
 ---
 
