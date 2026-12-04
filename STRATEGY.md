@@ -1,4 +1,4 @@
-# STRATEGY.md — BTC Ledger v2: dip-buy, no exits, guarded
+# STRATEGY.md — BTC Ledger v3: close-at-extreme
 
 ## The bounty (recap)
 
@@ -11,94 +11,88 @@ $50 (top 3: $30 / $14 / $6). All numbers below are exact-engine replicas
 (the kit's own `grade-local`, verified byte-identical decisions on two runs),
 unless marked OOS (42 rolling 72h Binance XXXBTC windows, 20 Oct–4 Dec 2026).
 
-## What v1 did, and why it lost (rank #342, score 1.0406)
+## What v2 did, and why it is not enough (rank #62, score 1.0758)
 
-v1 was a slow EMA(16)/EMA(64) trend rider: buy 33% on a 1% EMA cross, sell
-100% on the cross back, 64-close warmup. It scored 1.0406 (final 1.0614,
-worst DD 1.96%, 5 trades). The practice top 3 (1.0815 / 1.0809 / 1.0795)
-are ALL dip-buy bots. v1 waited for the EMA cross and missed the early dip;
-its entries came late and small. Per the top-3 rule for deterministic
-bounties, v2 is a total rebuild on the winners' architecture, not a tweak.
+v2 was a dip-buy bot: buy 50% of equity on a 1% pullback from the 48-candle
+high with the close back above EMA16, hold to the end, liquidate only if
+step-complete equity fell 3% from its peak. It scored 1.0758 (final 1.1030,
+worst DD 2.46%, 4 trades). The board top 3 (1.2447 / 1.1433 / 1.1324) are
+all far above it. The practice window's best single buy-and-hold is only
+~1.09, so 1.2447 requires chaining legs, not holding. A perfect-foresight
+leg-sequence DP (min leg 4 steps, 0.6% round-trip fees) reaches 1.3945 via
+18 legs, mostly RAY — so the headroom exists, but only by catching legs
+the v2 design never sees.
 
-## The false start: fable's dip-buy (score 0.9968)
+## What the perfect-foresight legs actually look like
 
-The first v2 draft followed a design written by `claude-fable-5.2` via the
-Bansos relay (the relay itself was later 429/503, so the code was implemented
-here from the written design). It scored 0.9968 with ONE trade in 288 steps.
-Diagnosis, measured on the practice data:
+The DP's winning legs have a structure no confirmation-based design catches:
 
-- Its dip was too deep: pullbacks from the 96-candle high are mostly
-  0.3–1.5% (median 0.995–0.997 under a valid trend); a 2–6% dip band
-  fires on 0 of 128 trend-valid ETH lines and 2 of 100 SOL lines.
-- Its recovery signal (close above the previous candle's HIGH) almost never
-  fires: the BTC-quoted high is inflated (the kit divides the asset high by
-  BTC's low), so close > prev high happens on only 24–57 of 287 lines.
-- Its fallback (10% entry) is illegal: the protocol only accepts pct 20–100;
-  the engine rejects pct 10 as malformed.
-- Its exits (trailing stop, trend-break sell) also hurt in every grid run:
-  they sell the rally early. Every exit variant scored below buy-and-hold.
+- Buy candles have mostly NEGATIVE bodies (avg ~−0.45%) and close near the
+  candle LOW (median lower wick 0.17% of price). Sell candles have POSITIVE
+  bodies (avg ~+0.4%) and close near the candle HIGH (median upper wick
+  0.09%).
+- The reversal happens IN the extreme candle itself, not on the next
+  candle's bounce or fade.
 
-## The v2 design (grid-searched)
+Thirteen designs were built and measured against this before v3 (all below
+v2 on practice): momentum rotation 0.89, EMA rotation 1.01, dip + take-profit
+swing ≤1.07, reversal swing (buy-the-bounce) 1.05, capitulation swing 1.06,
+trailing exit 1.07, micro-swing 0.99, and four relay-written designs
+(Qwen laggard 1.01, Fable breakout 0.95, Kimi pullback repair 0.94, Astra
+breakout-retest 0.97). The pattern: every confirmation-heavy design loses —
+confirmation costs 1–3 steps of a 4–22-step leg, and the leg's move is
+already half done by the time the confirmation fires.
+
+## The v3 design (grid-searched)
 
 - **Token trade (unchanged):** buy 20% of ETH on the first ETH line, sell it
   all on the next. Guarantees the ≥1 filled trade bar.
-- **Dip-buy:** after 24 closes of warmup, when the close is ≥ 1% below the
-  highest close of the last 48 candles AND the close is above EMA16 (a
-  green recovery candle, not a falling knife), buy 50% of equity.
-  No trend filter: the EMA trend filter kept the bot out of the best entries
-  (the pre-rally dip happens while EMA64 is still falling) and it also
-  lowered practice score in every grid run.
-- **50% or nothing:** the buy is sized at 50% of equity. If the 50% does
-  not fit in (cash − pending buys) the engine would reject it, so the bot
-  holds and skips that asset for the rest of the book — the slot goes to the
-  next asset whose signal fires and fits (first-come, first-served on two
-  50% slots). Shrinking the order to fit (49%) was tested and is strictly
-  worse: it bought SOL, the asset with the deepest drawdown, and the guard
-  fired (score 1.0007). On practice the book ends up RAY 50% (step 33, the
-  early −3% dip) + ETH 50% (step 93); SOL is skipped.
-- **No exits:** positions are held to the end (the engine liquidates at the
-  final close). Every exit variant in the grid (trailing 1–5%, trend-break,
-  hard stop) scored below the no-exit version.
-- **Portfolio guard only:** if step-complete equity falls 3% from its peak,
-  liquidate everything on the next line of each asset, then no re-entry for
-  48 steps (12h), and the peak resets to the liquidation equity. The guard
-  never fires on practice (max true DD 2.46%), so practice is unaffected;
-  on the 42 OOS windows it lifts the worst window from 0.73 to 0.92.
-  The equity used is step-complete (updated only on RAY's line, the last
-  line of each step, when every close and fill of that step is resolved):
-  a per-line peak is inflated ~0.55% by stale closes and false-fired the
-  guard on practice during development.
+- **Entry — buy the extreme candle itself:** after 25 closes of warmup,
+  when the close is ≥ 0.8% below the highest close of the last 24 candles
+  AND the candle is down (close < previous close) AND the close is within
+  0.4% of the candle's low, buy 100% of equity. No bounce confirmation, no
+  recovery filter — the down candle that closes at its low IS the signal.
+- **Exit — sell the extreme candle itself:** when the close is ≥ 5% above
+  the entry AND the candle is up (close > previous close) AND the close is
+  within 0.4% of the candle's high, sell 100%. No trailing stop: trailing
+  exits sold the big multi-leg rallies early (1.0660 vs 1.1160).
+- **100% or nothing:** the buy is sized at 100% of equity. If it does not
+  fit in (cash − pending buys) the engine would reject it, so the bot holds
+  and retries next line — no skip-forever rule, the slot frees when the
+  other position sells.
+- **No guard, no regime filter:** both were tested and neither helped (a
+  3%/2% equity guard and a ≥2-of-3-positive-48-candle regime gate left the
+  score unchanged or worse).
 
 ## Results
 
 | strategy | practice score | final | worst DD | trades | OOS mean / min (42w) |
-|---|---:|---:|---:|---:|---|
-| v2 (this bot) | **1.0758** | 1.1030 | 2.46% | 4 | 0.956 / 0.845 |
+|---|---:|---:|---:|---:|---:|
+| v3 (this bot) | **1.1160** | 1.1612 | 3.89% | 7 | 0.939 / 0.799 |
+| v2 (dip-buy) | 1.0758 | 1.1030 | 2.46% | 4 | 0.956 / 0.845 |
 | v1 (EMA trend) | 1.0406 | 1.0614 | 1.96% | 5 | 0.978 / 0.919 |
 | B&H 33/33/33 | 1.0544 | 1.0809 | 2.45% | 3 | 0.958 / 0.888 |
-| B&H ETH 100 | 1.0689 | 1.0886 | 1.81% | 1 | 0.968 / 0.877 |
 | house momentum | 0.6209 | 0.7880 | 21.20% | 440 | 0.612 / 0.560 |
-| practice #1 | 1.0815 | — | — | — | — |
+| board #1 | 1.2447 | — | — | — | — |
 
-v2 closes to within 0.0056 of the practice #1 (1.0815). The remaining gap is
-the 2.46% drawdown: the book is fully invested through the pre-rally dip at
-steps ~192–221 (SOL −3.1%, RAY −2.8% from their running peaks). Every
-attempt to cut that drawdown (exits, trend filter, deeper dips, smaller size)
-cost more final BTC than it saved in drawdown.
+v3 is the FIRST design to beat v2 on practice (+0.040). Trade log (fills):
+RAY buy step 25 → sell step 151 (rode a 126-step rally to the +5% take-profit,
+merging ~7 DP legs), RAY buy 158 → sell 250, ETH buy 255 → held to the end.
+So it rides the two big RAY rallies, it does NOT chain small legs — and it is
+still 0.129 below the board #1 (1.2447).
 
-## Why this shape wins rally windows (and what it risks)
+## Why this shape is a bet, not a safe upgrade
 
-The practice window is flat for 60h, then rallies +9% in the last 12h. The
-money is made by (a) buying the dips before the rally, (b) being fully
-invested through it, (c) never selling it. v2 does exactly that. Its risk is
-the mirror image: in a down window it buys dips that keep dipping and holds
-them to the end — OOS mean 0.956, worst window 0.845, vs v1's 0.978/0.919.
-This is a tournament ($30/$14/$6, winner-take-most): the safe bot scores
-~1.04 in a rally window and never makes the top 3; the aggressive dip-buy
-is the shape that wins rally windows. If the alt/BTC regime rolls over
-before entries close (11 Dec 19:00 WIB), switch back to the conservative
-v1 trend bot and resubmit — the final window is unseen and the regime check
-(5–11 Dec) decides.
+v3's OOS is WORSE than v2 (0.939 vs 0.956) and worse than v1 (0.978): it
+overfits the practice window's two big RAY rallies, which do not exist in
+most unseen windows. The practice window is a bull window (alts +7–10% vs
+BTC); most OOS windows are flat or down. This entry is a bet that the final
+window (11–14 Dec) looks more like the practice window than like the average
+OOS window — the recent regime (late Nov / early Dec) is bullish for alts.
+If the regime rolls over before entries close (11 Dec 19:00 WIB), pick v2
+back as the final entry: under the Force_Last rule the entry weighed is the
+entrant's latest OR the one it picked before the deadline, so an earlier
+entry can be re-picked. The v2 submission (01a24208) remains the fallback.
 
 ## Determinism and bookkeeping
 
@@ -110,7 +104,7 @@ next candle's open only when the next line arrives exactly one step later,
 otherwise it was rejected). Position state is derived from filled units,
 never from the decision alone, so a gap-rejected order self-corrects on the
 next line. The buy-fit check reproduces the engine's rejection rule
-(want = 50% of equity, rejected when it exceeds cash minus pending buys),
+(want = 100% of equity, rejected when it exceeds cash minus pending buys),
 so the books never diverge from the engine.
 
 ## Run it
