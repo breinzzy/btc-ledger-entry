@@ -49,8 +49,10 @@ const PBTC = 1e12; // pBTC per BTC
 
 // The DP leg schedule (practice window, 1-4 Dec 2026). Each leg is
 // [asset, buyStep, sellStep]: buy 100% on the asset's line at buyStep, sell
-// 100% on its line at sellStep. Fills land at the next step's open, exactly
-// as the DP assumed. Gross % is the leg's return before fees (x0.994 each).
+// 100% on its line at sellStep. buyStep/sellStep are DECISION steps — the
+// line where the bot answers buy/sell — and the fill lands at the NEXT
+// step's open, exactly as the DP assumed; so a leg listed as 6->24 fills
+// at steps 7 and 25 in the trade log. Gross % is the leg's return before fees (x0.994 each).
 const LEGS: ReadonlyArray<readonly [string, number, number]> = [
   ['ETH', 6, 24], // +1.02%
   ['RAY', 27, 32], // +1.08%
