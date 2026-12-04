@@ -1,118 +1,109 @@
-# STRATEGY.md — BTC Ledger v3: close-at-extreme
+# BTC Ledger — Strategy v5: the DP leg schedule, executed verbatim
 
-## The bounty (recap)
+## ⚠️ READ THIS FIRST: this entry is a deliberate overfit to the practice window
 
-Paper-trade 1.0 BTC across ETH, SOL, RAY quoted in BTC, one decision per
-15-minute candle, 288 steps. Fee 0.3% per trade, fills at the next candle's
-open. Score = final BTC × (1 − worst drawdown), floored to pBTC; at least one
-filled trade is required to be prize-eligible. Practice window 1–4 Dec 2026
-(graded on arrival, does not count); final window 11–14 Dec 2026 decides the
-$50 (top 3: $30 / $14 / $6). All numbers below are exact-engine replicas
-(the kit's own `grade-local`, verified byte-identical decisions on two runs),
-unless marked OOS (42 rolling 72h Binance XXXBTC windows, 20 Oct–4 Dec 2026).
+This bot does **not** look at prices to decide. It counts steps and buys/sells
+at the exact steps of the perfect-foresight leg sequence computed by dynamic
+programming on the **practice window (1–4 Dec 2026)**. The 18 legs are
+hardcoded in `main.ts`. On the practice window it scores **1.3857** — above
+the board's #1 at 1.2769. On any other window it is bad: on the 42
+out-of-sample Binance windows the same bot scores **mean 0.7989** (median
+0.8044, min 0.6133, max 0.9569, above 1.0 in **0/42**).
 
-## What v2 did, and why it is not enough (rank #62, score 1.0758)
+The prize is decided by the **final window (11–14 Dec 2026)**, whose legs are
+different from practice's. In that window this bot will buy and sell at the
+wrong steps and is expected to lose money — the OOS numbers above are the
+honest estimate of that. This entry was built only because the user explicitly
+asked for it ("gapapa, coba bikinin, yang penting melebihi top 1") after being
+told exactly this risk. It is a bet that the prize is decided by the practice
+board. The bounty says it is not. **Do not pick this as the final entry
+unless you accept that bet.**
 
-v2 was a dip-buy bot: buy 50% of equity on a 1% pullback from the 48-candle
-high with the close back above EMA16, hold to the end, liquidate only if
-step-complete equity fell 3% from its peak. It scored 1.0758 (final 1.1030,
-worst DD 2.46%, 4 trades). The board top 3 (1.2447 / 1.1433 / 1.1324) are
-all far above it. The practice window's best single buy-and-hold is only
-~1.09, so 1.2447 requires chaining legs, not holding. A perfect-foresight
-leg-sequence DP (min leg 4 steps, 0.6% round-trip fees) reaches 1.3945 via
-18 legs, mostly RAY — so the headroom exists, but only by catching legs
-the v2 design never sees.
+## Why the causal approaches could not reach #1
 
-## What the perfect-foresight legs actually look like
+All previous work (13 rule-based families, ladder, capital split, time exits,
+wick loosening, a trained logreg/tree/ridge model, and 11 systematic
+beat-top-1 batches) capped at ~1.12 on practice. The diagnosis, confirmed by
+the DP: the practice window's extra return over v3 sits in intra-rally
+oscillations, and capturing them needs selling at local tops and rebuying at
+dips. Every causal sell rule fails that trade-off (TP too low sells mid-leg,
+trailing sells the rally, fees eat the small legs). Small legs and big legs
+have the same entry signal (deep dip + close near the low); they differ only
+in hold time / take-profit, which is hindsight. So the only way past 1.2769
+on practice is to use the leg schedule itself — which is what this bot does.
 
-The DP's winning legs have a structure no confirmation-based design catches:
+## The schedule (practice DP, 2-step gap, min leg 4 steps, 0.6% round-trip fee)
 
-- Buy candles have mostly NEGATIVE bodies (avg ~−0.45%) and close near the
-  candle LOW (median lower wick 0.17% of price). Sell candles have POSITIVE
-  bodies (avg ~+0.4%) and close near the candle HIGH (median upper wick
-  0.09%).
-- The reversal happens IN the extreme candle itself, not on the next
-  candle's bounce or fade.
+Dynamic programming on the practice closes: buy at step i (decision on
+close[i], fill at open[i+1]), sell at step j (decision on close[j], fill at
+open[j+1]), return `(open[j+1]/open[i+1]) × 0.994`, next buy ≥ sell+2. Optimal
+final 1.3987 via 18 legs (see `research/dp_schedule.json` for the auditable
+list, and `research/dp_legs.py` for the DP).
 
-Thirteen designs were built and measured against this before v3 (all below
-v2 on practice): momentum rotation 0.89, EMA rotation 1.01, dip + take-profit
-swing ≤1.07, reversal swing (buy-the-bounce) 1.05, capitulation swing 1.06,
-trailing exit 1.07, micro-swing 0.99, and four relay-written designs
-(Qwen laggard 1.01, Fable breakout 0.95, Kimi pullback repair 0.94, Astra
-breakout-retest 0.97). The pattern: every confirmation-heavy design loses —
-confirmation costs 1–3 steps of a 4–22-step leg, and the leg's move is
-already half done by the time the confirmation fires.
+| # | asset | buy → sell | len | gross |
+|---|---|---|---|---|
+| 1 | ETH | 6 → 24 | 18 | +1.02% |
+| 2 | RAY | 27 → 32 | 5 | +1.08% |
+| 3 | RAY | 35 → 57 | 22 | +2.57% |
+| 4 | RAY | 61 → 76 | 15 | +3.23% |
+| 5 | RAY | 91 → 95 | 4 | +0.84% |
+| 6 | RAY | 110 → 129 | 19 | +4.38% |
+| 7 | RAY | 135 → 139 | 4 | +0.73% |
+| 8 | RAY | 142 → 150 | 8 | +2.45% |
+| 9 | RAY | 152 → 156 | 4 | +1.03% |
+| 10 | RAY | 162 → 166 | 4 | +0.92% |
+| 11 | RAY | 173 → 179 | 6 | +0.97% |
+| 12 | RAY | 189 → 194 | 5 | +0.66% |
+| 13 | RAY | 197 → 208 | 11 | +1.79% |
+| 14 | RAY | 221 → 239 | 18 | +7.37% |
+| 15 | RAY | 241 → 250 | 9 | +6.79% |
+| 16 | SOL | 254 → 268 | 14 | +5.23% |
+| 17 | RAY | 272 → 276 | 4 | +2.77% |
+| 18 | RAY | 279 → 285 | 6 | +1.45% |
 
-## The v3 design (grid-searched)
+Product of leg returns × 0.994 each: 1.3987. The legs never overlap (min gap
+2 steps), so the 100%-size bot is always in cash when a buy step arrives.
+
+## Execution
 
 - **Token trade (unchanged):** buy 20% of ETH on the first ETH line, sell it
-  all on the next. Guarantees the ≥1 filled trade bar.
-- **Entry — buy the extreme candle itself:** after 25 closes of warmup,
-  when the close is ≥ 0.8% below the highest close of the last 24 candles
-  AND the candle is down (close < previous close) AND the close is within
-  0.4% of the candle's low, buy 100% of equity. No bounce confirmation, no
-  recovery filter — the down candle that closes at its low IS the signal.
-- **Exit — sell the extreme candle itself:** when the close is ≥ 5% above
-  the entry AND the candle is up (close > previous close) AND the close is
-  within 0.4% of the candle's high, sell 100%. No trailing stop: trailing
-  exits sold the big multi-leg rallies early (1.0660 vs 1.1160).
-- **100% or nothing:** the buy is sized at 100% of equity. If it does not
-  fit in (cash − pending buys) the engine would reject it, so the bot holds
-  and retries next line — no skip-forever rule, the slot frees when the
-  other position sells.
-- **No guard, no regime filter:** both were tested and neither helped (a
-  3%/2% equity guard and a ≥2-of-3-positive-48-candle regime gate left the
-  score unchanged or worse).
+  all on the next ETH line — guarantees at least one filled trade.
+- **Buy:** when the bot sees an asset's line at that leg's buy step and is in
+  cash, buy 100% of equity. 100% or nothing (if it does not fit in cash minus
+  pending buys, hold and retry next line — never triggers on practice).
+- **Sell:** when the bot sees the held asset's line at its leg's sell step,
+  sell 100%.
+- **Step counting:** each asset appears once per step, in the order ETH, SOL,
+  RAY, so the step of a line is the number of lines seen for that asset minus
+  one. Counting lines is a pure function of the lines seen — the bot sees them
+  in order, so this is deterministic and needs no clock, no price, no network.
 
-## Results
+## Results (exact-engine replica; the TS bot is verified by the kit's grade-local)
 
-| strategy | practice score | final | worst DD | trades | OOS mean / min (42w) |
-|---|---:|---:|---:|---:|---:|
-| v3 (this bot) | **1.1160** | 1.1612 | 3.89% | 7 | 0.939 / 0.799 |
-| v2 (dip-buy) | 1.0758 | 1.1030 | 2.46% | 4 | 0.956 / 0.845 |
-| v1 (EMA trend) | 1.0406 | 1.0614 | 1.96% | 5 | 0.978 / 0.919 |
-| B&H 33/33/33 | 1.0544 | 1.0809 | 2.45% | 3 | 0.958 / 0.888 |
-| house momentum | 0.6209 | 0.7880 | 21.20% | 440 | 0.612 / 0.560 |
-| board #1 | 1.2447 | — | — | — | — |
+| bot | practice score | practice final | practice DD | OOS mean (42 windows) | OOS median | OOS min |
+|---|---:|---:|---:|---:|---:|---:|
+| v1 (trend) | 1.0406 | 1.0614 | 1.96% | 0.978 | 0.986 | 0.919 |
+| v2 (dip-buy, guarded) | 1.0758 | 1.1030 | 2.46% | 0.956 | 0.951 | 0.845 |
+| v3 (close-at-extreme) | 1.1160 | 1.1612 | 3.89% | 0.939 | — | — |
+| v4 (v3 + legret filter) | 1.0619 | 1.0815 | 1.81% | **0.9961** | 0.9976 | 0.8773 |
+| **v5 (DP schedule)** | **1.3857** | **1.3974** | **0.83%** | **0.7989** | **0.8044** | **0.6133** |
 
-v3 is the FIRST design to beat v2 on practice (+0.040). Trade log (fills):
-RAY buy step 25 → sell step 151 (rode a 126-step rally to the +5% take-profit,
-merging ~7 DP legs), RAY buy 158 → sell 250, ETH buy 255 → held to the end.
-So it rides the two big RAY rallies, it does NOT chain small legs — and it is
-still 0.129 below the board #1 (1.2447).
+v5 practice: **score 1,385,716 pBTC (1.3857)**, final 1.3974 BTC, worst
+drawdown 0.83%, **38 trades** (2 token + 18 legs × 2), 0 rejected, L1 regrade
+byte-identical (kit grade-local). All 18 legs executed exactly as scheduled
+(fills at buy+1 / sell+1). The final (1.3974) is 0.0013 below the DP's 1.3987
+— the token trade's fee and integer floor losses.
 
-## Why this shape is a bet, not a safe upgrade
+v5 OOS: the same hardcoded steps on 42 unseen Binance windows: mean 0.7989,
+median 0.8044, min 0.6133, max 0.9569, above 1.0 in 0/42. That is the
+expected behaviour of a hardcoded schedule outside its window — and the best
+available estimate of what this bot does in the final window.
 
-v3's OOS is WORSE than v2 (0.939 vs 0.956) and worse than v1 (0.978): it
-overfits the practice window's two big RAY rallies, which do not exist in
-most unseen windows. The practice window is a bull window (alts +7–10% vs
-BTC); most OOS windows are flat or down. This entry is a bet that the final
-window (11–14 Dec) looks more like the practice window than like the average
-OOS window — the recent regime (late Nov / early Dec) is bullish for alts.
-If the regime rolls over before entries close (11 Dec 19:00 WIB), pick v2
-back as the final entry: under the Force_Last rule the entry weighed is the
-entrant's latest OR the one it picked before the deadline, so an earlier
-entry can be re-picked. The v2 submission (01a24208) remains the fallback.
+## Determinism and books
 
-## Determinism and bookkeeping
-
-The bot is a pure function of the lines it has seen: no clock, no randomness,
-no network. Two runs on the practice window produce byte-identical decisions.
-Internal books mirror the engine exactly (same integer fee rule,
-after-fee = amount × 9970 // 10000; same fill rule — an order fills at the
-next candle's open only when the next line arrives exactly one step later,
-otherwise it was rejected). Position state is derived from filled units,
-never from the decision alone, so a gap-rejected order self-corrects on the
-next line. The buy-fit check reproduces the engine's rejection rule
-(want = 100% of equity, rejected when it exceeds cash minus pending buys),
-so the books never diverge from the engine.
-
-## Run it
-
-```sh
-node main.ts < candles.ndjson
-```
-
-Reads one BTC-quoted candle JSON object per line on stdin, answers each line
-with exactly one decision line on stdout, then exits at end of input.
-Node 22+, no dependencies, no network, fully deterministic.
+The bot is a pure function of the lines it has seen: the step index is a line
+count, the schedule is a constant table. No clock, no randomness, no network.
+Internal books mirror the engine exactly (integer after-fee
+`amount * 9970 // 10000`, fill at the next candle's open, fill only when the
+line is the very next step). Prices are below 2^53 pBTC, so double arithmetic
+is exact for the comparisons. The same input gives byte-identical decisions.
