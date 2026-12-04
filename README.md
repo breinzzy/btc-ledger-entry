@@ -6,9 +6,9 @@
 
 A trading bot for make.fun's "BTC Ledger: Trade 14 Assets, Keep the Most BTC" bounty ($50 in USDC). It starts with 1.0 BTC of paper money and trades ETH, SOL and RAY against BTC on 15-minute candles, scored on final BTC × (1 − worst drawdown).
 
-The bot (v3): one small token trade up front (guarantees the ≥1 filled trade bar), then it buys the extreme candle itself — a down candle that closes within 0.4% of its low after a 0.8% dip from the 24-candle high, all-in at 100% of equity — and sells the up candle that closes within 0.4% of its high once the position is up 5%. No bounce confirmation, no trailing stop, no guard: every confirmation-based design tested lost 1–3 steps of each leg to the lag. Full reasoning, measurements and out-of-sample results in [STRATEGY.md](STRATEGY.md).
+The bot (v5): it executes the perfect-foresight leg schedule computed by dynamic programming on the practice window — 18 legs (mostly RAY), buying 100% at each leg's buy step and selling 100% at its sell step, counting steps from the lines it sees. One small token trade up front guarantees the ≥1 filled trade bar. Full reasoning, the leg table, and the honest risk in [STRATEGY.md](STRATEGY.md).
 
-Practice window score: **1.1160** (final 1.1612 BTC, worst drawdown 3.89%, 7 trades) vs 1.0758 for v2 (dip-buy) and 1.0406 for v1 (slow EMA trend). Board #1 sits at 1.2447. The 42-window out-of-sample mean is 0.939 (worse than v2's 0.956) — this entry bets the final window looks more like the practice bull window than the average unseen window; if the regime rolls over before entries close (11 Dec 19:00 WIB), v2 can be re-picked as the final entry.
+**⚠️ This is a deliberate overfit to the practice window.** Practice score: **1.3857** (final 1.3974 BTC, worst drawdown 0.83%, 38 trades), above the board's #1 at 1.2769. But on the 42 out-of-sample Binance windows the same bot scores **mean 0.7989** (above 1.0 in 0/42) — the hardcoded steps are arbitrary outside the practice window. The prize is decided by the final window (11–14 Dec), whose legs differ, so this entry is expected to lose money there. It was built only because the user explicitly asked for it, knowing the risk. Do not pick it as the final entry unless you accept that bet.
 
 ## Run it
 
