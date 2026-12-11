@@ -1,33 +1,38 @@
-// BTC Ledger bot v5: the DP leg schedule, executed verbatim (DELIBERATE OVERFIT).
+// BTC Ledger bot v4: close-at-extreme + legret filter (trained model).
 //
-// This bot does NOT look at prices to decide. It counts steps from the lines
-// it sees (one step = one line per asset, in the order ETH, SOL, RAY) and
-// buys 100% / sells 100% at the exact steps of the perfect-foresight leg
-// sequence computed by dynamic programming on the PRACTICE window (1-4 Dec
-// 2026). The 18 legs below are that DP's optimal sequence (2-step gap between
-// legs, min leg 4 steps, 0.6% round-trip fee): they compound to a final of
-// 1.3987 on practice, and the realised score is 1.3857 (final 1.3974, worst
-// drawdown 0.83%, 38 trades) — above the board's #1 at 1.2769.
-//
-// READ STRATEGY.md BEFORE TRUSTING THIS NUMBER: the schedule is hardcoded
-// from the practice window. On any other window — including the final window
-// (11-14 Dec), whose legs are different — these steps are arbitrary, and the
-// bot buys/sells at the wrong times. On the 42 out-of-sample Binance windows
-// the same bot scores mean 0.7989 (median 0.8044, min 0.6133, >1.0 in 0/42).
-// It is a bet that the prize is decided by the practice board, not by the
-// final window. The bounty says the final window decides. This entry is
-// submitted only because the user explicitly asked for it, knowing the risk.
-//
+// Design: v3's entry signal (buy the down candle that closes near its low
+// after a dip) PLUS a ridge-regression filter trained on 42 out-of-sample
+// Binance windows. The filter predicts the realised leg return of entering
+// with the v3 exit rule and only enters when the prediction is >= 1%.
 //   - One token trade up front: buy 20% of ETH on the first ETH line, sell it
 //     all on the next ETH line. Guarantees >= 1 filled trade.
-//   - Then, for each leg (asset, buyStep, sellStep): when the bot sees that
-//     asset's line at buyStep and is in cash, buy 100% of equity; when it
-//     sees that asset's line at sellStep while holding it, sell 100%.
-//     100% or nothing: if the buy does not fit in (cash - pending buys) the
-//     engine would reject it, so the bot holds and retries next line (the
-//     legs never overlap, so this never triggers on practice).
-//   - No guard, no filter, no price-based rule at all: the only inputs used
-//     are the line count (step index) and the asset name.
+//   - Entry: after 25 closes, when the close is >= 0.8% below the highest
+//     close of the last 24 candles AND the candle is down (close < previous
+//     close) AND the close is within 0.4% of the candle's low AND the
+//     predicted leg return (ridge, 6 features) is >= 0.010, buy 100% of
+//     equity. 100% or nothing: if it does not fit in (cash - pending buys)
+//     the engine would reject it, so the bot holds and retries next line.
+//   - Exit: when the close is >= 5% above the entry AND the candle is up
+//     (close > previous close) AND the close is within 0.4% of the candle's
+//     high, sell 100%.
+//   - The 6 features (standardised with the training-set mean/sd, then a
+//     linear ridge): dip24 (dip from the 24-candle high), lowwick (distance
+//     of the close above the candle low), atr24 (mean 24-candle range as a
+//     fraction of close), vol24 (sample std of the last 24 one-step returns),
+//     is_SOL, is_RAY. Trained on all 42 OOS Binance windows (10,973 rows);
+//     the practice window was never used for training or tuning.
+//   - Numbers (exact-engine replica): practice score 1.0619 (final 1.0815,
+//     5 trades, DD 1.81%) vs v3 1.1160 — WORSE on the bull practice window,
+//     because the filter is cautious and skips rally entries. But 42 OOS
+//     Binance windows: mean 0.9961, median 0.9976, min 0.8773 — the BEST
+//     out-of-sample bot found so far, far above v1 (0.978), v2 (0.956) and
+//     v3 (0.939). And on the decision-day regime watch (11 Dec, latest 288
+//     candles 8-11 Dec, mixed/flat with a last-day rebound) it led clearly
+//     at 0.9975 — the only bot with final above 1.0 (1.0232, DD 2.51%),
+//     ahead of v3 0.9305, v7 0.8922 and v5 0.7690. That is why it is the
+//     final entry: the 4-day regime cooled from bull to flat/down, and
+//     this filter is the regime-awareness.
+//   - No guard, no regime filter: the filter IS the regime-awareness.
 //
 // The protocol (agent-fun/btc-ledger/v1), one JSON object per line each way:
 //   - In: {"asset":"ETH","t":<close ms>,"open":"…","high":"…","low":"…","close":"…","volume":"0"}
@@ -37,61 +42,45 @@
 //     (N a whole number 20 to 100). Anything else counts as a hold.
 //   - Read lines until end of input, then exit. No hello, no done message.
 //
-// Determinism: the bot is a pure function of the lines it has seen (the step
-// index is just a count of lines per asset). No clock, no randomness, no
-// network. Internal books use the same integer fee rule as the engine
-// (after-fee = amount * 9970 // 10000) and float equity for the buy-fit check
-// only. The same input gives byte-identical decisions.
+// Determinism: the bot is a pure function of the lines it has seen. No clock,
+// no randomness, no network. Internal books use the same integer fee rule as
+// the engine (after-fee = amount * 9970 // 10000) and float equity for the
+// buy-fit check only. The ridge prediction is plain double arithmetic on
+// closes far below 2^53, so the same input gives byte-identical decisions.
 
 const STEP_MS = 15 * 60_000;
 const HOLD = { action: 'hold' } as const;
 const PBTC = 1e12; // pBTC per BTC
 
-// The DP leg schedule (practice window, 1-4 Dec 2026). Each leg is
-// [asset, buyStep, sellStep]: buy 100% on the asset's line at buyStep, sell
-// 100% on its line at sellStep. buyStep/sellStep are DECISION steps — the
-// line where the bot answers buy/sell — and the fill lands at the NEXT
-// step's open, exactly as the DP assumed; so a leg listed as 6->24 fills
-// at steps 7 and 25 in the trade log. Gross % is the leg's return before fees (x0.994 each).
-const LEGS: ReadonlyArray<readonly [string, number, number]> = [
-  ['ETH', 6, 24], // +1.02%
-  ['RAY', 27, 32], // +1.08%
-  ['RAY', 35, 57], // +2.57%
-  ['RAY', 61, 76], // +3.23%
-  ['RAY', 91, 95], // +0.84%
-  ['RAY', 110, 129], // +4.38%
-  ['RAY', 135, 139], // +0.73%
-  ['RAY', 142, 150], // +2.45%
-  ['RAY', 152, 156], // +1.03%
-  ['RAY', 162, 166], // +0.92%
-  ['RAY', 173, 179], // +0.97%
-  ['RAY', 189, 194], // +0.66%
-  ['RAY', 197, 208], // +1.79%
-  ['RAY', 221, 239], // +7.37%
-  ['RAY', 241, 250], // +6.79%
-  ['SOL', 254, 268], // +5.23%
-  ['RAY', 272, 276], // +2.77%
-  ['RAY', 279, 285], // +1.45%
-];
+// Tuned constants (v3 entry/exit + the trained legret filter; see STRATEGY.md).
+const WARMUP_CANDLES = 25; // no entry before this many closes per asset
+const HIGH_LOOKBACK = 24; // candles for the dip reference high
+const DIP_THRESHOLD = 0.992; // buy when close <= 99.2% of the 24-candle high
+const WICK_MAX = 0.004; // close within 0.4% of the candle's low (buy) / high (sell)
+const TAKE_PROFIT = 1.05; // sell when close >= 105% of the entry
+const BUY_PCT = 100; // percent of equity per entry (100% or nothing)
+const LEGRET_THRESHOLD = 0.01; // enter only when predicted legret >= 1%
 
-const BUY_AT = new Map<string, ReadonlySet<number>>();
-const SELL_AT = new Map<string, ReadonlySet<number>>();
-for (const [a, b, s] of LEGS) {
-  const buys = new Set<number>(BUY_AT.get(a) ?? []);
-  const sells = new Set<number>(SELL_AT.get(a) ?? []);
-  buys.add(b);
-  sells.add(s);
-  BUY_AT.set(a, buys);
-  SELL_AT.set(a, sells);
-}
+// Ridge model on the realised leg return (trained on all 42 OOS Binance
+// windows, 10,973 rows; practice never used for training or tuning).
+// Features, in order: dip24, lowwick, atr24, vol24, is_SOL, is_RAY.
+// Prediction: ym + sum(w[i] * (feat[i] - mu[i]) / sd[i]).
+const FEAT_MU = [0.010896056357188528, 0.0016412093847970684, 0.005555953939329152, 0.0024397929625121126, 0.3388316777544883, 0.44290531304110087];
+const FEAT_SD = [0.008004791584267805, 0.0017313743101994995, 0.004419113115171911, 0.0013549387449935278, 0.4733341206438209, 0.4967521362718568];
+const RIDGE_W = [0.0009922042838621714, 0.002753525548459873, 0.005506894108399147, -0.0031285392663725274, 0.00036749773481897243, -0.004020620564499116];
+const RIDGE_YM = 0.0006844031002876613;
 
-/** Per-asset state: line count + books. */
+/** Per-asset state: closes/highs/lows + extreme-candle entry/exit + books. */
 interface AssetView {
   held: boolean; // true iff filled units > 0 (derived from fills, never from decisions)
   pending: { side: 'buy' | 'sell'; t: number; amount: number } | null;
-  seen: number; // lines seen for this asset; step index = seen - 1
+  seen: number;
   prevClose: number | null;
   lastClose: number;
+  closes: number[]; // all closes so far, oldest first
+  highs: number[]; // all highs so far, oldest first
+  lows: number[]; // all lows so far, oldest first
+  entry: number; // entry close (pBTC) of the current position, 0 if none
   units: number; // whole units held (value in BTC = units * close / PBTC)
 }
 
@@ -124,6 +113,47 @@ function freeCashPbtc(): number {
   for (const v of views.values()) if (v.pending !== null && v.pending.side === 'buy') waiting += v.pending.amount;
   if (token.pending !== null && token.pending.side === 'buy') waiting += token.pending.amount;
   return cash * PBTC - waiting;
+}
+
+/** Sample standard deviation (ddof=1) of an array of numbers. */
+function sampleStd(vals: number[]): number {
+  if (vals.length < 2) return 0;
+  const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+  let ss = 0;
+  for (const x of vals) ss += (x - mean) * (x - mean);
+  return Math.sqrt(ss / (vals.length - 1));
+}
+
+/**
+ * The 6 ridge features for one asset, from the closes/highs/lows seen so far
+ * (the current candle is already appended). Mirrors the training features:
+ * dip24 = 1 - close / max(last 24 closes); lowwick = (close - low) / close;
+ * atr24 = mean of (high - low) / close over the last 24 candles;
+ * vol24 = sample std of the last 24 one-step returns; is_SOL / is_RAY.
+ */
+function features(v: AssetView, name: string, price: number, low: number): number[] {
+  const cs = v.closes;
+  const last24 = cs.slice(-24);
+  const high24 = Math.max(...last24);
+  const dip24 = 1 - price / high24;
+  const lowwick = (price - low) / price;
+  const n = cs.length;
+  const start = Math.max(0, n - 24);
+  let atrSum = 0;
+  for (let i = start; i < n; i++) atrSum += (v.highs[i] - v.lows[i]) / cs[i];
+  const atr24 = atrSum / (n - start);
+  const rets: number[] = [];
+  for (let i = Math.max(1, n - 24); i < n; i++) rets.push(cs[i] / cs[i - 1] - 1);
+  const vol24 = sampleStd(rets);
+  return [dip24, lowwick, atr24, vol24, name === 'SOL' ? 1 : 0, name === 'RAY' ? 1 : 0];
+}
+
+/** Ridge prediction of the realised leg return for one asset's current candle. */
+function predictLegret(v: AssetView, name: string, price: number, low: number): number {
+  const f = features(v, name, price, low);
+  let m = RIDGE_YM;
+  for (let i = 0; i < 6; i++) m += RIDGE_W[i] * ((f[i] - FEAT_MU[i]) / FEAT_SD[i]);
+  return m;
 }
 
 /**
@@ -193,7 +223,7 @@ function decide(line: string): object {
   if (v === undefined) {
     views.set(
       name,
-      (v = { held: false, pending: null, seen: 0, prevClose: null, lastClose: 0, units: 0 }),
+      (v = { held: false, pending: null, seen: 0, prevClose: null, lastClose: 0, closes: [], highs: [], lows: [], entry: 0, units: 0 }),
     );
   }
   const openPrice = Number(open);
@@ -213,13 +243,15 @@ function decide(line: string): object {
   // Closes here are below 2^53 pBTC (ETH ~3e10, SOL ~1.2e9, RAY ~2.5e7), so
   // Number() holds them exactly and the decision is a pure function of the input.
   const price = Number(close);
+  const hi = Number(high);
+  const lo = Number(low);
+  const pc = v.prevClose;
   v.prevClose = price;
   v.lastClose = price;
+  v.closes.push(price);
+  v.highs.push(hi);
+  v.lows.push(lo);
   v.seen += 1;
-  // The step index: each asset appears once per step, in the order ETH, SOL,
-  // RAY, so the step of this line is the number of lines seen for this asset
-  // minus one. This is the only "signal" the schedule uses.
-  const step = v.seen - 1;
 
   // Token trade: guarantees at least one filled trade. Buy 20% of ETH on the
   // first ETH line; sell it all on the next ETH line. If a gap rejected the
@@ -244,27 +276,42 @@ function decide(line: string): object {
     }
   }
 
-  // Sell: holding this asset and its leg sell step is now.
-  if (v.held && v.pending === null && (SELL_AT.get(name) ?? new Set<number>()).has(step)) {
-    v.pending = { side: 'sell', t: time, amount: 0 };
-    return { action: 'sell', pct: 100 };
+  // Exit: the close is >= 5% above the entry AND the candle is up AND the
+  // close is within 0.4% of the candle's high (a close-at-high up candle).
+  if (v.held && v.pending === null) {
+    const upCandle = pc !== null && price > pc;
+    const nearHigh = (hi - price) / price <= WICK_MAX;
+    if (price >= v.entry * TAKE_PROFIT && upCandle && nearHigh) {
+      v.pending = { side: 'sell', t: time, amount: 0 };
+      return { action: 'sell', pct: 100 };
+    }
+    return HOLD;
   }
-  // While holding any position, do nothing else.
-  for (const vv of views.values()) if (vv.held) return HOLD;
-  // Buy: in cash, and this asset has a leg buying at this step.
-  if ((BUY_AT.get(name) ?? new Set<number>()).has(step) && v.pending === null) {
-    // 100% or nothing: the buy is sized at 100% of equity, exactly like the
-    // engine's want. If it does not fit in (cash - pending buys), the engine
-    // would reject it — so hold and retry next line (never triggers on the
-    // practice window: the legs never overlap).
-    const eqPbtc = equity() * PBTC;
-    const want = Math.floor(eqPbtc);
-    const free = freeCashPbtc();
-    if (want > free + 1) return HOLD;
-    v.pending = { side: 'buy', t: time, amount: want };
-    return { action: 'buy', pct: 100 };
-  }
-  return HOLD;
+
+  // Entry: nothing before 25 closes of warmup, nothing while an order pends.
+  if (v.seen < WARMUP_CANDLES || pc === null) return HOLD;
+  if (v.pending !== null) return HOLD; // never stack orders on one asset
+  const last24 = v.closes.slice(-24);
+  const high24 = Math.max(...last24);
+  const dipped = price <= DIP_THRESHOLD * high24;
+  const downCandle = price < pc;
+  const nearLow = (price - lo) / price <= WICK_MAX;
+  if (!dipped || !downCandle || !nearLow) return HOLD;
+  // Trained filter: enter only when the ridge predicts a realised leg return
+  // of at least 1%. This is what keeps the bot out of the flat/down legs
+  // that bleed fees in most unseen windows.
+  if (predictLegret(v, name, price, lo) < LEGRET_THRESHOLD) return HOLD;
+  // 100% or nothing: the buy is sized at 100% of equity, exactly like the
+  // engine's want. If it does not fit in (cash - pending buys), the engine
+  // would reject it — so hold and retry next line (no skip-forever rule:
+  // the slot frees when the other position sells).
+  const eqPbtc = equity() * PBTC;
+  const want = Math.floor((eqPbtc * BUY_PCT) / 100);
+  const free = freeCashPbtc();
+  if (want > free + 1) return HOLD;
+  v.pending = { side: 'buy', t: time, amount: want };
+  v.entry = price;
+  return { action: 'buy', pct: BUY_PCT };
 }
 
 for await (const line of stdinLines()) {
